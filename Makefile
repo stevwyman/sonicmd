@@ -1,4 +1,4 @@
-.PHONY: help models devices up down logs status sidecar sidecar-meet sidecar-venv app-venv capture-test
+.PHONY: help models devices up down logs status sidecar sidecar-meet sidecar-venv app-venv capture-test test
 
 # Extra sidecar flags, e.g.
 #   make sidecar-meet MIC_DEVICE='MacBook Air-Mikrofon'
@@ -18,6 +18,7 @@ help:
 	@echo "  make status        Show app / sidecar"
 	@echo "  make devices       List macOS audio capture devices"
 	@echo "  make capture-test  Record 3s from BlackHole, then 3s from the Mac mic (speak during the mic part)"
+	@echo "  make test          Run the app and host unit tests"
 	@echo "  make sidecar       Capture system audio (BlackHole) from the terminal"
 	@echo "  make sidecar-meet  Stereo: left Mac mic, right BlackHole (or use Start capture in the UI)"
 	@echo "  Extra sidecar flags: make sidecar-meet MIC_DEVICE='MacBook Air-Mikrofon'"
@@ -38,6 +39,16 @@ sidecar-venv:
 
 capture-test:
 	./scripts/capture-test.sh
+
+test:
+	@if [ ! -x .venv-app/bin/python ]; then $(MAKE) app-venv; fi
+	@if [ ! -x .venv-host/bin/python ]; then $(MAKE) sidecar-venv; fi
+	.venv-app/bin/python -m unittest discover -s tests -p 'test_session*.py' -v
+	.venv-app/bin/python -m unittest discover -s tests -p 'test_summarizer*.py' -v
+	.venv-host/bin/python -m unittest discover -s tests -p 'test_absorb*.py' -v
+	.venv-host/bin/python -m unittest discover -s tests -p 'test_words*.py' -v
+	.venv-host/bin/python -m unittest discover -s tests -p 'test_split*.py' -v
+	.venv-host/bin/python -m unittest discover -s tests -p 'test_notes*.py' -v
 
 up:
 	@if [ ! -x .venv-app/bin/python ]; then $(MAKE) app-venv; fi

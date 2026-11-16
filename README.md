@@ -107,13 +107,13 @@ make up
 Open [http://127.0.0.1:8780](http://127.0.0.1:8780). Press **New meeting**, choose where you are listening, then **Start recording**.
 
 - **StenoPod Speakers · meeting only** records one channel: what is playing through the Mac speakers. Set Sound → Output to `StenoPod Speakers`. The microphone is not opened.
-- **StenoPod Headphones · you + meeting** records stereo. Left is the Mac microphone, right is what you hear in the headphones. Set Sound → Output to `StenoPod Headphones`, and Input to the Mac microphone.
+- **StenoPod Headphones · you + meeting** records stereo. Left is the Mac microphone, right is what you hear in the headphones. Set Sound → Output to `StenoPod Headphones`, and Input to the Mac microphone. StenoPod does not move the Input volume slider. If that slider is low, turn it up; a very low level captures almost nothing.
 
-While recording, Transcribe stays off. **Stop recording** closes the wav under `.run/captures/` and starts transcription on its own: pyannote labels speakers on the whole recording, Whisper writes each turn with its language, then notes are written. Min and Max next to the source choose the speaker count (leave them blank for automatic, or set them equal for an exact count). Those values are saved with the meeting and used again by **Transcribe again**. The **Recordings** list opens any saved wav and can rerun speakers, transcript, and notes. **Download** saves the transcript or the notes. Rename a speaker to store that voice; a later meeting can reuse the name.
+While recording, Transcribe stays off. **Stop recording** only closes the wav under `.run/captures/`. Press **Transcribe** to label speakers, write each turn, and then write notes. Min and Max next to the source choose the speaker count (leave them blank for automatic, or set them equal for an exact count). Those values are saved with the meeting and used again by **Transcribe again**. The **Recordings** list opens any saved wav and can rerun speakers, transcript, and notes. **Download** saves the transcript or the notes. Rename a speaker to store that voice; a later meeting can reuse the name.
 
-You can still start capture from a terminal with `make sidecar` or `make sidecar-meet` if you want the logs in that window. The web app is the path that transcribes after stop.
+You can still start capture from a terminal with `make sidecar` or `make sidecar-meet` if you want the logs in that window. Stop there closes the wav as well. Press **Transcribe** in the web app when you want the transcript.
 
-`Ctrl+C` / **Stop recording** closes the wav. Retry a saved wav with `./.venv-host/bin/python host/sidecar.py --file .run/captures/stenopod-….wav`.
+`Ctrl+C` / **Stop recording** closes the wav and does not start transcription. Retry a saved wav from the web app with **Transcribe**, or with `./.venv-host/bin/python host/sidecar.py --file .run/captures/stenopod-….wav`.
 
 ### Hugging Face token (required for speakers)
 
@@ -149,7 +149,9 @@ Stop the stack with `make down`. Logs: `make logs`.
 
 **Sidecar lamp stays dark.** Press **Start recording**, or run `make sidecar`. The app must be up at http://127.0.0.1:8780. Model download happens when you press **Transcribe**, and the first run can take a few minutes.
 
-**No speech in the transcript.** System output is not the multi-output device, or ffmpeg is capturing the wrong index (`make devices`, then `--device 1`). Capture can be running with a silent BlackHole — check the sidecar log for levels. Stop recording (transcription starts on its own), or press **Transcribe** on that row.
+**No speech in the transcript.** System output is not the multi-output device, or ffmpeg is capturing the wrong index (`make devices`, then `--device 1`). Capture can be running with a silent BlackHole — check the sidecar log for levels. Stop recording, then press **Transcribe** on that row.
+
+**Quiet microphone.** StenoPod leaves the Mac Input slider where it is. If the sidecar log says the input volume is low, turn it up in System Settings → Sound → Input. Sound Input must stay the Mac microphone, not AirPods.
 
 **LLM lamp is red.** The Qwen weights are not in the Hugging Face cache. Run `make models` once while online.
 
@@ -159,7 +161,7 @@ Stop the stack with `make down`. Logs: `make logs`.
 
 **HF token errors.** Accept the 3.1 and segmentation-3.0 terms, put `HF_TOKEN` in `.env`, and run `make models`. Transcription does not download models.
 
-**Out of memory.** pyannote (PyTorch), Whisper, and the MLX notes model all sit on the Mac. Notes start after Whisper has exited. If the machine swaps, close other apps.
+**Out of memory.** pyannote (PyTorch), Whisper, and the MLX notes model all sit on the Mac. A headphone recording loads one speaker pipeline, finishes that channel, and only then loads the other. Notes stay loaded between note updates and are released before the next recording or transcription, so Qwen is not sitting in memory next to Whisper. If the machine swaps, close other apps.
 
 ## Layout
 

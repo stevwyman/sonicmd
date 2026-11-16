@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import json
+import logging
+import os
 from pathlib import Path
 from typing import Any
 
 from stenopod.models import Session, utc_now
+
+log = logging.getLogger("stenopod.store")
 
 
 class SessionStore:
@@ -12,27 +16,62 @@ class SessionStore:
         self.data_dir = data_dir
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.current = Session()
+        # Parsed session headers, keyed by (name, mtime_ns, size). A poll can
+        # reuse these instead of reading every meeting again.
+        self._file_meta: dict[tuple[str, int, int], dict[str, Any] | None] = {}
         self._load_latest()
 
     def _session_path(self, session: Session) -> Path:
         return self.data_dir / f"{session.id}.json"
 
-    def _load_latest(self) -> None:
-        files = sorted(self.data_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
-        if not files:
-            return
+    def _write_json(self, path: Path, text: str) -> None:
+        tmp = path.with_name(path.name + ".tmp")
+        with tmp.open("w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+
+    def _read_session(self, path: Path) -> Session | None:
         try:
-            payload = json.loads(files[0].read_text())
-            self.current = Session.model_validate(payload)
-            # Runtime-only: a restart never has an in-flight LLM job.
-            self.current.summarizing = False
-            self.current.transcribing = False
+            payload = json.loads(path.read_text())
+            session = Session.model_validate(payload)
         except Exception:
-            self.current = Session()
+            log.warning("Skipping unreadable session %s", path.name)
+            return None
+        # Runtime-only: a restart never has an in-flight LLM job.
+        session.summarizing = False
+        session.transcribing = False
+        return session
+
+    def _load_latest(self) -> None:
+        files = []
+        for path in self.data_dir.glob("*.json"):
+            try:
+                files.append((path.stat().st_mtime, path))
+            except OSError:
+                continue
+        files.sort(key=lambda item: item[0], reverse=True)
+        for _mtime, path in files:
+            session = self._read_session(path)
+            if session is not None:
+                self.current = session
+                return
 
     def save(self) -> None:
         path = self._session_path(self.current)
-        path.write_text(self.current.model_dump_json(indent=2))
+        self._write_json(path, self.current.model_dump_json(indent=2))
+
+    def session_file_stamp(self) -> tuple[tuple[str, int, int], ...]:
+        items: list[tuple[str, int, int]] = []
+        for path in self.data_dir.glob("*.json"):
+            try:
+                st = path.stat()
+            except OSError:
+                continue
+            items.append((path.name, st.st_mtime_ns, st.st_size))
+        items.sort()
+        return tuple(items)
 
     def new_session(self) -> Session:
         self.save()
@@ -52,56 +91,86 @@ class SessionStore:
         self.current.transcribing = False
         return self.current
 
+    def _file_token(self, path: Path) -> tuple[str, int, int] | None:
+        try:
+            st = path.stat()
+        except OSError:
+            return None
+        return (path.name, st.st_mtime_ns, st.st_size)
+
+    def _meta_from_file(self, path: Path) -> dict[str, Any] | None:
+        try:
+            payload = json.loads(path.read_text())
+        except Exception:
+            log.warning("Skipping unreadable session %s", path.name)
+            return None
+        audio = payload.get("audio_path") or ""
+        if not audio:
+            return None
+        try:
+            key = str(Path(audio).resolve())
+        except OSError:
+            return None
+        segments = payload.get("segments") or []
+        try:
+            cursor = float(payload.get("audio_cursor_s") or 0.0)
+        except (TypeError, ValueError):
+            cursor = 0.0
+        return {
+            "audio_key": key,
+            "id": str(payload.get("id") or path.stem),
+            "title": payload.get("title") or "Untitled session",
+            "segments": len(segments) if isinstance(segments, list) else 0,
+            "cursor": cursor,
+        }
+
+    def _disk_index(self) -> dict[str, tuple[int, dict[str, Any]]]:
+        used: dict[tuple[str, int, int], dict[str, Any] | None] = {}
+        best: dict[str, tuple[int, dict[str, Any]]] = {}
+        for path in self.data_dir.glob("*.json"):
+            token = self._file_token(path)
+            if token is None:
+                continue
+            if token in self._file_meta:
+                meta = self._file_meta[token]
+            else:
+                meta = self._meta_from_file(path)
+            used[token] = meta
+            if not meta:
+                continue
+            mtime_ns = token[1]
+            prev = best.get(meta["audio_key"])
+            if prev is None or mtime_ns >= prev[0]:
+                best[meta["audio_key"]] = (mtime_ns, meta)
+        self._file_meta = used
+        return best
+
+    def _public_meta(self, meta: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": meta["id"],
+            "title": meta["title"],
+            "segments": meta["segments"],
+            "cursor": meta["cursor"],
+        }
+
     def find_id_for_audio(self, wav: Path) -> str | None:
         try:
-            target = wav.resolve()
+            target = str(wav.resolve())
         except OSError:
             return None
         if self.current.audio_path:
             try:
-                if Path(self.current.audio_path).resolve() == target:
+                if str(Path(self.current.audio_path).resolve()) == target:
                     return self.current.id
             except OSError:
                 pass
-        best_id = None
-        best_mtime = -1.0
-        for path in self.data_dir.glob("*.json"):
-            try:
-                payload = json.loads(path.read_text())
-                audio = payload.get("audio_path") or ""
-                if not audio or Path(audio).resolve() != target:
-                    continue
-            except Exception:
-                continue
-            mtime = path.stat().st_mtime
-            if mtime >= best_mtime:
-                best_mtime = mtime
-                best_id = str(payload.get("id") or path.stem)
-        return best_id
+        meta = self.sessions_by_audio().get(target)
+        if not meta:
+            return None
+        return str(meta["id"])
 
     def sessions_by_audio(self) -> dict[str, dict[str, Any]]:
-        best: dict[str, tuple[float, dict[str, Any]]] = {}
-        for path in self.data_dir.glob("*.json"):
-            try:
-                payload = json.loads(path.read_text())
-                audio = payload.get("audio_path") or ""
-                if not audio:
-                    continue
-                key = str(Path(audio).resolve())
-                segments = payload.get("segments") or []
-                meta = {
-                    "id": str(payload.get("id") or path.stem),
-                    "title": payload.get("title") or "Untitled session",
-                    "segments": len(segments) if isinstance(segments, list) else 0,
-                    "cursor": float(payload.get("audio_cursor_s") or 0.0),
-                }
-            except Exception:
-                continue
-            mtime = path.stat().st_mtime
-            prev = best.get(key)
-            if prev is None or mtime >= prev[0]:
-                best[key] = (mtime, meta)
-        found = {key: item[1] for key, item in best.items()}
+        found = {key: self._public_meta(meta) for key, (_mtime, meta) in self._disk_index().items()}
         if self.current.audio_path:
             try:
                 key = str(Path(self.current.audio_path).resolve())
@@ -153,14 +222,12 @@ class SessionStore:
             others.sort(key=lambda path: path.stat().st_mtime, reverse=True)
             loaded = False
             for path in others:
-                try:
-                    self.current = Session.model_validate(json.loads(path.read_text()))
-                    self.current.summarizing = False
-                    self.current.transcribing = False
-                    loaded = True
-                    break
-                except Exception:
+                session = self._read_session(path)
+                if session is None:
                     continue
+                self.current = session
+                loaded = True
+                break
             if not loaded:
                 self.current = Session()
         for path in doomed:

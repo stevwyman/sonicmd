@@ -73,6 +73,7 @@ _finish_task: asyncio.Task | None = None
 _notes_task: asyncio.Task | None = None
 _rerun_backup: dict[str, dict[str, Any]] = {}
 _duration_cache: dict[str, tuple[int, int, float]] = {}
+_recordings_cache: tuple[tuple, list[dict[str, Any]]] | None = None
 _job_cancel = False
 STAGE_NAMES = {
     "pyannote": "Speakers",
@@ -88,6 +89,19 @@ _job_clock: dict[str, Any] = {
 }
 
 
+def _audio_time(value: float | None) -> float | None:
+    """A position in the recording, or None when the value is unusable."""
+    if value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(number) or number < 0 or number > 48 * 3600:
+        return None
+    return number
+
+
 class IngestSegment(BaseModel):
     text: str
     lang: str = "und"
@@ -96,6 +110,9 @@ class IngestSegment(BaseModel):
     speaker: str = "A"
     duration_ms: int = 0
     speaker_score: float | None = None
+    audio_start_s: float | None = None
+    audio_end_s: float | None = None
+    covered_s: float | None = None
 
     @field_validator("source")
     @classmethod
@@ -110,6 +127,21 @@ class IngestSegment(BaseModel):
         if value is None or not math.isfinite(float(value)):
             return None
         return float(value)
+
+    @field_validator("audio_start_s", "audio_end_s", "covered_s")
+    @classmethod
+    def finite_audio_time(cls, value: float | None) -> float | None:
+        return _audio_time(value)
+
+    @model_validator(mode="after")
+    def audio_range_in_order(self) -> IngestSegment:
+        if (
+            self.audio_start_s is not None
+            and self.audio_end_s is not None
+            and self.audio_end_s < self.audio_start_s
+        ):
+            self.audio_start_s, self.audio_end_s = self.audio_end_s, self.audio_start_s
+        return self
 
 
 class SidecarStatus(BaseModel):
@@ -386,10 +418,43 @@ def capture_wav(path: str) -> Path:
     return target
 
 
+def _wav_stamp(root: Path) -> tuple[tuple[str, int, int], ...]:
+    items: list[tuple[str, int, int]] = []
+    for path in root.glob("*.wav"):
+        try:
+            st = path.stat()
+        except OSError:
+            continue
+        items.append((path.name, st.st_mtime_ns, st.st_size))
+    items.sort()
+    return tuple(items)
+
+
+def _current_recording_sig() -> tuple:
+    session = store.current
+    return (
+        session.id,
+        session.title,
+        len(session.segments),
+        round(float(session.audio_cursor_s or 0.0), 3),
+        session.audio_path or "",
+    )
+
+
 def list_recordings() -> list[dict[str, Any]]:
+    global _recordings_cache
     root = captures_dir()
     if not root.is_dir():
         return []
+    key = (_wav_stamp(root), store.session_file_stamp(), _current_recording_sig())
+    if _recordings_cache is not None and _recordings_cache[0] == key:
+        return [dict(row) for row in _recordings_cache[1]]
+    rows = _build_recordings(root)
+    _recordings_cache = (key, rows)
+    return [dict(row) for row in rows]
+
+
+def _build_recordings(root: Path) -> list[dict[str, Any]]:
     index = store.sessions_by_audio()
     rows: list[dict[str, Any]] = []
     wavs = sorted(root.glob("*.wav"), key=lambda item: item.stat().st_mtime, reverse=True)
@@ -822,6 +887,7 @@ async def begin_transcription(
     path = store.current.audio_path
     if not path or not Path(path).is_file():
         raise HTTPException(400, "No recording on disk for this meeting.")
+    await asyncio.to_thread(summarizer.release)
     _job_cancel = False
     reset_job_clock()
     async with lock:
@@ -884,6 +950,7 @@ async def lifespan(_app: FastAPI):
     resume_task = asyncio.create_task(resume_unfinished_recording())
     yield
     resume_task.cancel()
+    await asyncio.to_thread(summarizer.release)
     await asyncio.to_thread(sidecar_ctl.stop, True)
 
 
@@ -932,9 +999,11 @@ async def add_segment(body: IngestSegment) -> dict[str, Any]:
         speaker=speaker,
         duration_ms=max(0, body.duration_ms),
         speaker_score=body.speaker_score,
+        audio_start_s=body.audio_start_s,
+        audio_end_s=body.audio_end_s,
     )
     async with lock:
-        store.current.segments.append(segment)
+        store.current.append_turn(segment, covered_s=body.covered_s)
         if len(store.current.segments) == 1 and store.current.title == "Untitled session":
             store.current.title = text[:72]
         store.save()
@@ -1040,6 +1109,7 @@ async def capture_start(request: Request, body: CaptureStartBody | None = None) 
                 dur = 0
         if dur > 1.0:
             raise HTTPException(409, "This meeting already has a recording. Start a new meeting first.")
+    await asyncio.to_thread(summarizer.release)
     try:
         # Speakers is the meeting mix only. Headphones is the stereo mic + meeting capture.
         capture_source = "system" if payload.source in {"speakers", "system"} else payload.source

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import wave
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -506,7 +508,10 @@ def words_to_blocks(
     """
     pending = []
     for word in words:
-        if len(word) < 3 or float(word[1]) < transcribe_from - 0.05:
+        # Drop a word that ended at or before the cursor. The turn that
+        # contained it is already saved, and keeping the word would append
+        # that sentence again.
+        if len(word) < 3 or float(word[1]) <= transcribe_from + 1e-3:
             continue
         lang = _lang_code(word[3]) if len(word) > 3 else "und"
         pending.append((float(word[0]), float(word[1]), str(word[2]), lang))
@@ -779,6 +784,55 @@ def process_range(
     return emit_blocks(blocks, client, source, audio, origin_s, pipeline)
 
 
+def release_pipeline(pipeline) -> None:
+    """Drop one pyannote pipeline before the other channel loads its own."""
+    if pipeline is None:
+        return
+    inner = getattr(pipeline, "pipeline", None)
+    embedder = getattr(pipeline, "embed", None)
+    try:
+        pipeline.pipeline = None
+    except Exception:
+        pass
+    try:
+        pipeline.embed = None
+    except Exception:
+        pass
+    del inner, embedder
+    import gc
+
+    gc.collect()
+    try:
+        import torch
+
+        empty = getattr(getattr(torch, "mps", None), "empty_cache", None)
+        if callable(empty):
+            empty()
+    except Exception:
+        pass
+
+
+def _remap_voices(
+    raw: dict[str, list[float]],
+    blocks: list[tuple[str, float, float, str, str]],
+    mapping: dict[str, str],
+) -> dict[str, list[float]]:
+    duration: dict[str, float] = {}
+    for key, start, end, _text, _lang in blocks:
+        duration[key] = max(duration.get(key, 0.0), end - start)
+    out: dict[str, list[float]] = {}
+    best: dict[str, float] = {}
+    for key, vec in raw.items():
+        letter = mapping.get(key)
+        if not letter:
+            continue
+        span = duration.get(key, 0.0)
+        if letter not in out or span > best.get(letter, -1.0):
+            out[letter] = vec
+            best[letter] = span
+    return out
+
+
 def process_split_channels(
     left: np.ndarray,
     right: np.ndarray,
@@ -787,15 +841,19 @@ def process_split_channels(
     client,
     whisper_model: str,
     source: str,
-    remote_pipeline,
-    local_pipeline,
+    remote_factory: Callable[[], Any],
+    local_factory: Callable[[], Any],
     on_progress=None,
     transcribe_from: float = 0.0,
     min_speakers: int | None = None,
     max_speakers: int | None = None,
     local_present: bool = True,
 ) -> int:
-    """Transcribe stereo capture without mixing: left=you, right=them."""
+    """Transcribe stereo capture without mixing: left=you, right=them.
+
+    The right-channel diarizer, including its voice vectors, is released
+    before the left-channel diarizer is built. Whisper may stay loaded.
+    """
     print("Speakers: right channel is them (system), left channel is you (mic)", flush=True)
     them_min, them_max = min_speakers, max_speakers
     if local_present:
@@ -805,46 +863,65 @@ def process_split_channels(
             them_max = max(1, int(them_max) - 1)
     them_raw: list[tuple[str, float, float, str, str]] = []
     you_raw: list[tuple[str, float, float, str, str]] = []
+    them_voices: dict[str, list[float]] = {}
+    you_voices: dict[str, list[float]] = {}
     right_peak = float(np.max(np.abs(right))) if right.size else 0.0
     left_peak = float(np.max(np.abs(left))) if left.size else 0.0
     if right_peak >= 0.008:
-        them_blocks = blocks_from_audio(
-            right,
-            origin_s,
-            transcribe_clip,
-            whisper_model,
-            remote_pipeline,
-            on_progress=on_progress,
-            transcribe_from=transcribe_from,
-            min_speakers=them_min,
-            max_speakers=them_max,
-            label="them",
-        )
-        them_raw = [(f"them-{letter}", start, end, text, lang) for letter, start, end, text, lang in them_blocks]
+        remote = None
+        try:
+            remote = remote_factory()
+            them_blocks = blocks_from_audio(
+                right,
+                origin_s,
+                transcribe_clip,
+                whisper_model,
+                remote,
+                on_progress=on_progress,
+                transcribe_from=transcribe_from,
+                min_speakers=them_min,
+                max_speakers=them_max,
+                label="them",
+            )
+            them_raw = [
+                (f"them-{letter}", start, end, text, lang) for letter, start, end, text, lang in them_blocks
+            ]
+            them_voices = _profile_vectors(them_raw, right, origin_s, getattr(remote, "embed", None))
+        finally:
+            release_pipeline(remote)
+            remote = None
     if local_present and left_peak >= 0.012:
-        you_blocks = blocks_from_audio(
-            left,
-            origin_s,
-            transcribe_clip,
-            whisper_model,
-            local_pipeline,
-            on_progress=on_progress,
-            transcribe_from=transcribe_from,
-            min_speakers=1,
-            max_speakers=1,
-            label="you",
-        )
-        you_raw = [("you", start, end, text, lang) for _letter, start, end, text, lang in you_blocks]
+        local = None
+        try:
+            local = local_factory()
+            you_blocks = blocks_from_audio(
+                left,
+                origin_s,
+                transcribe_clip,
+                whisper_model,
+                local,
+                on_progress=on_progress,
+                transcribe_from=transcribe_from,
+                min_speakers=1,
+                max_speakers=1,
+                label="you",
+            )
+            you_raw = [("you", start, end, text, lang) for _letter, start, end, text, lang in you_blocks]
+            you_voices = _profile_vectors(you_raw, left, origin_s, getattr(local, "embed", None))
+        finally:
+            release_pipeline(local)
+            local = None
     tagged = you_raw + them_raw
     mapping = _appearance_map(tagged)
-    merged = [(mapping[key], start, end, text, lang) for key, start, end, text, lang in sorted(tagged, key=lambda row: (row[1], row[2]))]
+    merged = [
+        (mapping[key], start, end, text, lang)
+        for key, start, end, text, lang in sorted(tagged, key=lambda row: (row[1], row[2]))
+    ]
     posted = emit_blocks(merged, client, source, None, origin_s, None)
     try:
-        you_final = [(mapping[key], start, end, text, lang) for key, start, end, text, lang in you_raw]
-        them_final = [(mapping[key], start, end, text, lang) for key, start, end, text, lang in them_raw]
-        voices = {}
-        voices.update(_profile_vectors(you_final, left, origin_s, getattr(local_pipeline, "embed", None)))
-        voices.update(_profile_vectors(them_final, right, origin_s, getattr(remote_pipeline, "embed", None)))
+        voices: dict[str, list[float]] = {}
+        voices.update(_remap_voices(you_voices, you_raw, mapping))
+        voices.update(_remap_voices(them_voices, them_raw, mapping))
         if voices and hasattr(client, "send_voices"):
             client.send_voices([{"id": letter, "embedding": vec} for letter, vec in voices.items()])
     except Exception as exc:
@@ -956,6 +1033,28 @@ def blocks_from_audio(
     )
 
 
+def covered_prefix(
+    posted: list[tuple[float, float]],
+    pending_starts: list[float],
+) -> float:
+    """Seconds a retry can skip without losing a turn that is not fully saved.
+
+    ``pending_starts`` are the starts of blocks still waiting, including any
+    post that failed. A saved turn that runs past the first of those starts
+    holds the cursor at that turn's start, so the next pass rewrites it whole
+    instead of cutting it in half.
+    """
+    if not posted:
+        return 0.0
+    if not pending_starts:
+        return max(end for _start, end in posted)
+    boundary = min(pending_starts)
+    sticking = [start for start, end in posted if end > boundary + 1e-3]
+    if sticking:
+        return min(min(sticking), boundary)
+    return boundary
+
+
 def emit_blocks(
     blocks: list[tuple[str, float, float, str, str]],
     client,
@@ -964,17 +1063,35 @@ def emit_blocks(
     origin_s: float,
     pipeline,
 ) -> int:
+    items = sorted(
+        (block for block in blocks if block[3]),
+        key=lambda block: (block[1], block[2]),
+    )
+    posted_spans: list[tuple[float, float]] = []
+    failed_starts: list[float] = []
     posted = 0
-    for letter, start, end, text, lang in blocks:
-        if not text:
-            continue
+    for index, (letter, start, end, text, lang) in enumerate(items):
         duration_ms = int(round(1000 * max(end - start, 0.05)))
+        pending = failed_starts + [items[later][1] for later in range(index + 1, len(items))]
+        covered = covered_prefix(posted_spans + [(float(start), float(end))], pending)
         print(f"[{letter} {lang} {duration_ms}ms @ {start:.1f}s] {text}", flush=True)
         try:
-            client.send_segment(text, lang, source, letter, duration_ms, None)
+            client.send_segment(
+                text,
+                lang,
+                source,
+                letter,
+                duration_ms,
+                None,
+                audio_start_s=float(start),
+                audio_end_s=float(end),
+                covered_s=covered,
+            )
+            posted_spans.append((float(start), float(end)))
             posted += 1
         except Exception as exc:
             print(f"failed to post segment: {exc}", flush=True)
+            failed_starts.append(float(start))
     try:
         vectors = _profile_vectors(blocks, audio, origin_s, getattr(pipeline, "embed", None))
         if vectors and hasattr(client, "send_voices"):

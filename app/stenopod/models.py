@@ -33,6 +33,25 @@ class Segment(BaseModel):
     speaker: str = "A"
     duration_ms: int = 0
     speaker_score: float | None = None
+    # Position in the recording. Empty on turns saved before this was recorded.
+    audio_start_s: float | None = None
+    audio_end_s: float | None = None
+
+
+def _same_speaker_overlap(old: Segment, speaker: str, start: float, end: float) -> bool:
+    """True when two turns are the same person and the times overlap, not merely touch."""
+    if old.speaker != speaker or old.audio_start_s is None or old.audio_end_s is None:
+        return False
+    return old.audio_end_s > start + 0.05 and old.audio_start_s < end - 0.05
+
+
+def _turn_sort_key(item: tuple[int, Segment]) -> tuple[int, int, float]:
+    # Turns saved before they had a position stay in front, in the order they
+    # arrived. Timed turns follow, in recording order.
+    index, segment = item
+    if segment.audio_start_s is None:
+        return (0, index, 0.0)
+    return (1, 0, segment.audio_start_s)
 
 
 class Session(BaseModel):
@@ -66,6 +85,45 @@ class Session(BaseModel):
     def speaker_label(self, speaker: str) -> str:
         custom = self.speaker_names.get(speaker, "").strip()
         return custom or f"Speaker {speaker}"
+
+    def append_turn(self, segment: Segment, covered_s: float | None = None) -> None:
+        """Store a turn and remember how much of the recording is safe to skip.
+
+        A second pass over the same speaker and time replaces the old turn.
+        Turns with no audio position are dropped when the cursor is still at
+        the start, because that pass would otherwise append them again.
+        ``covered_s`` is the prefix a retry can skip. It stays put when a
+        posted turn still overlaps something that is not posted yet.
+        """
+        start = segment.audio_start_s
+        end = segment.audio_end_s
+        anchored = start is not None and end is not None
+        drop_unanchored = anchored and self.audio_cursor_s <= 0.05
+        kept: list[tuple[int, Segment]] = []
+        dropped_unanchored = False
+        for index, old in enumerate(self.segments):
+            if drop_unanchored and old.audio_end_s is None:
+                dropped_unanchored = True
+                continue
+            if (
+                anchored
+                and start is not None
+                and end is not None
+                and _same_speaker_overlap(old, segment.speaker, start, end)
+            ):
+                continue
+            kept.append((index, old))
+        kept.append((len(self.segments), segment))
+        kept.sort(key=_turn_sort_key)
+        self.segments = [item for _index, item in kept]
+        if dropped_unanchored:
+            self.notes = ""
+            self.notes_updated_at = None
+            self.last_summarized_index = 0
+        elif self.last_summarized_index > len(self.segments):
+            self.last_summarized_index = len(self.segments)
+        if covered_s is not None and covered_s > self.audio_cursor_s:
+            self.audio_cursor_s = covered_s
 
     def pending_text(self, start: int | None = None) -> str:
         index = self.last_summarized_index if start is None else max(0, start)

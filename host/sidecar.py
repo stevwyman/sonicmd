@@ -216,25 +216,16 @@ def macos_input_volume() -> float | None:
         return None
 
 
-def macos_set_input_volume(percent: float) -> None:
-    level = max(0, min(100, int(round(percent))))
-    subprocess.run(
-        ["osascript", "-e", f"set volume input volume {level}"],
-        capture_output=True,
-        text=True,
-    )
-
-
 def prepare_mac_microphone() -> None:
-    """The Mac mic is unusable at a 5–10% Input slider; raise it before capture."""
+    """Warn when the Mac mic slider is low. The slider is left where the user set it."""
     vol = macos_input_volume()
     if vol is None:
         return
     print(f"macOS Input volume: {vol:.0f}%", flush=True)
     if vol < 50:
-        macos_set_input_volume(80)
         print(
-            "  Raised Input volume to 80%. Speech was being captured at almost nothing.",
+            "  Input volume is low. Turn it up in System Settings → Sound → Input. "
+            "StenoPod leaves the slider alone; a very low level captures almost nothing.",
             flush=True,
         )
 
@@ -570,6 +561,10 @@ class AppClient:
         speaker: str,
         duration_ms: int,
         speaker_score: float | None = None,
+        *,
+        audio_start_s: float | None = None,
+        audio_end_s: float | None = None,
+        covered_s: float | None = None,
     ) -> None:
         payload = {
             "text": text,
@@ -584,6 +579,19 @@ class AppClient:
             score = float(speaker_score)
             if math.isfinite(score):
                 payload["speaker_score"] = score
+        for key, value in (
+            ("audio_start_s", audio_start_s),
+            ("audio_end_s", audio_end_s),
+            ("covered_s", covered_s),
+        ):
+            if value is None:
+                continue
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(number) and 0.0 <= number <= 48 * 3600:
+                payload[key] = number
         with self._lock:
             r = self.http.post(f"{self.base_url}/api/segments", json=payload)
         if r.is_error:
@@ -1107,9 +1115,8 @@ def run_file(args: argparse.Namespace, client: AppClient) -> None:
         else:
             print("Pipeline: left=you (mic), right=them (system). Whisper on each side, then merge.")
             has_local = left_s >= 4.0
-            remote_pipe = _remote_pipeline(args, has_local)
-            local_pipe = PyannoteDiarizer(num_speakers=1)
             client.heartbeat(False, str(path), "file", args.model, phase="transcribing", wav=str(path))
+            # The second diarizer is built only after the first channel is released.
             process_split_channels(
                 left,
                 right,
@@ -1118,8 +1125,8 @@ def run_file(args: argparse.Namespace, client: AppClient) -> None:
                 client,
                 args.model,
                 "file",
-                remote_pipe,
-                local_pipe,
+                lambda: _remote_pipeline(args, has_local),
+                lambda: PyannoteDiarizer(num_speakers=1),
                 on_progress=client.send_progress,
                 transcribe_from=start_s,
                 min_speakers=_speaker_floor(args),
@@ -1222,8 +1229,10 @@ def run_capture_test() -> None:
     if vol is not None:
         print(f"Input volume: {vol:.0f}%")
         if vol < 50:
-            macos_set_input_volume(80)
-            print("  Input volume was too low for speech. Raised it to 80%.")
+            print(
+                "  Input volume is low. Turn it up in System Settings → Sound → Input. "
+                "This test does not move the slider."
+            )
     if inp and "airpod" in inp.lower():
         print("  WARNING: Sound Input is AirPods. Switch Input to MacBook Air-Mikrofon.")
     devices = list_audio_devices()
