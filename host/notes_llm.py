@@ -61,7 +61,7 @@ def _ensure_weights() -> None:
     _LOADED = True
 
 
-def _generate(system: str, user: str) -> str:
+def _generate(system: str, user: str, max_tokens: int = 1200) -> str:
     _ensure_weights()
     from mlx_lm.generate import generate
 
@@ -82,7 +82,7 @@ def _generate(system: str, user: str) -> str:
             _MODEL,
             _TOKENIZER,
             prompt=prompt,
-            max_tokens=1200,
+            max_tokens=max(64, min(int(max_tokens), 1200)),
             sampler=sampler,
             verbose=False,
         )
@@ -91,7 +91,7 @@ def _generate(system: str, user: str) -> str:
             _MODEL,
             _TOKENIZER,
             prompt=prompt,
-            max_tokens=1200,
+            max_tokens=max(64, min(int(max_tokens), 1200)),
             temp=0.2,
             verbose=False,
         )
@@ -119,11 +119,12 @@ def _serve(stdin: TextIO | None = None, stdout: TextIO | None = None) -> int:
             return 1
         system = str(payload.get("system") or "")
         user = str(payload.get("user") or "")
+        max_tokens = payload.get("max_tokens")
         if not user.strip():
             _write_reply(outgoing, {"ok": False, "error": "notes request was empty"})
             continue
         try:
-            text = _generate(system, user)
+            text = _generate(system, user) if max_tokens is None else _generate(system, user, int(max_tokens))
         except SystemExit as exc:
             _write_reply(outgoing, {"ok": False, "error": str(exc) or "notes model is not available"})
             return 1
@@ -139,10 +140,11 @@ def _oneshot(stdin: TextIO | None = None, stdout: TextIO | None = None) -> int:
     payload = json.loads(incoming.read() or "{}")
     system = str(payload.get("system") or "")
     user = str(payload.get("user") or "")
+    max_tokens = payload.get("max_tokens")
     if not user.strip():
         print("notes request was empty", file=sys.stderr)
         return 1
-    text = _generate(system, user)
+    text = _generate(system, user) if max_tokens is None else _generate(system, user, int(max_tokens))
     outgoing.write(text)
     if text and not text.endswith("\n"):
         outgoing.write("\n")

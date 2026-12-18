@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import subprocess
 import threading
 from pathlib import Path
@@ -16,6 +17,10 @@ log = logging.getLogger("stenopod.summarizer")
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 HOST_PYTHON = REPO_ROOT / ".venv-host" / "bin" / "python"
 NOTES_SCRIPT = REPO_ROOT / "host" / "notes_llm.py"
+# Keep one request small enough that a local 7B model can finish reliably.
+# Splits keep word boundaries so speaker and timing context remains readable
+# in every bounded prompt.
+MAX_TRANSCRIPT_CHARS = 9_000
 
 
 def _drain_stderr(proc: subprocess.Popen[str]) -> None:
@@ -235,9 +240,43 @@ class Summarizer:
             return False
         return proc.returncode == 0
 
+    @staticmethod
+    def split_transcript(transcript: str, limit: int = MAX_TRANSCRIPT_CHARS) -> list[str]:
+        """Split a long meeting at turn boundaries without dropping text."""
+        text = transcript.strip()
+        if not text:
+            return [""]
+        chunks: list[str] = []
+        current = ""
+        # Keep each word with its following whitespace so splitting never
+        # joins two words or drops a turn boundary.
+        for piece in re.findall(r"\S+\s*|\s+", text):
+            if len(piece) > limit:
+                if current:
+                    chunks.append(current)
+                    current = ""
+                chunks.extend(piece[i : i + limit] for i in range(0, len(piece), limit))
+                continue
+            if current and len(current) + len(piece) > limit:
+                chunks.append(current)
+                current = ""
+            current += piece
+        if current:
+            chunks.append(current)
+        return chunks or [""]
+
     async def summarize(self, previous_notes: str, new_transcript: str, language: str = "") -> str:
-        payload = {
-            "system": SYSTEM_PROMPT,
-            "user": build_user_prompt(previous_notes, new_transcript, language),
-        }
-        return await asyncio.to_thread(self._request, payload)
+        """Fold a long transcript in bounded passes through the warm model."""
+        notes = previous_notes
+        chunks = self.split_transcript(new_transcript)
+        for index, chunk in enumerate(chunks):
+            # Earlier passes are compact checkpoints. The final pass gets more
+            # room for the completed markdown document.
+            max_tokens = 700 if index < len(chunks) - 1 else 1_000
+            payload = {
+                "system": SYSTEM_PROMPT,
+                "user": build_user_prompt(notes, chunk, language),
+                "max_tokens": max_tokens,
+            }
+            notes = await asyncio.to_thread(self._request, payload)
+        return notes

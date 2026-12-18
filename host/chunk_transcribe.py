@@ -14,11 +14,12 @@ from pyannote_diarize import SpeakerTurn
 
 MIN_TURN_S = 0.45
 MIN_SPEECH_S = 0.35
-# Whisper's own window. Overlapping windows were merging two guesses of the
-# same sentence ("can't cannot"). A repeated token from a music sting is
-# dropped instead.
+# Leave a little context at every boundary. Reconciliation below removes the
+# duplicate words, while the overlap prevents a sentence split at 30 seconds
+# from being lost by both clips.
 WHISPER_WINDOW_S = 30.0
-WHISPER_HOP_S = 30.0
+WHISPER_HOP_S = 28.0
+UNKNOWN_SPEAKER = "U"
 
 
 def trim_to_speech(
@@ -56,6 +57,53 @@ def speech_seconds(audio: np.ndarray, thresh: float = 0.015) -> float:
         return 0.0
     peaks = np.max(np.abs(x[:n].reshape(-1, hop)), axis=1)
     return float(np.count_nonzero(peaks >= thresh) * hop / SAMPLE_RATE)
+
+
+def audio_diagnostics(audio: np.ndarray, thresh: float = 0.008) -> dict[str, float]:
+    """Small, durable capture-health summary for one recorded channel."""
+    x = np.ascontiguousarray(np.asarray(audio, dtype=np.float32).reshape(-1))
+    if not x.size:
+        return {"duration_s": 0.0, "speech_s": 0.0, "longest_silence_s": 0.0}
+    hop = SAMPLE_RATE
+    peaks = [float(np.max(np.abs(x[a : a + hop]))) for a in range(0, x.size, hop)]
+    longest = current = active = 0
+    for peak in peaks:
+        if peak >= thresh:
+            active += 1
+            current = 0
+        else:
+            current += 1
+            longest = max(longest, current)
+    return {
+        "duration_s": round(x.size / SAMPLE_RATE, 3),
+        "speech_s": float(active),
+        "longest_silence_s": float(longest),
+    }
+
+
+def activity_spans(audio: np.ndarray, thresh: float = 0.015) -> list[list[float]]:
+    """One-second speech-like regions, merged across short pauses."""
+    x = np.ascontiguousarray(np.asarray(audio, dtype=np.float32).reshape(-1))
+    active = [
+        float(np.max(np.abs(x[a : a + SAMPLE_RATE]))) >= thresh
+        for a in range(0, x.size, SAMPLE_RATE)
+    ]
+    spans: list[list[float]] = []
+    start: int | None = None
+    for index, present in enumerate(active + [False]):
+        if present and start is None:
+            start = index
+        elif not present and start is not None:
+            if index - start >= 1:
+                spans.append([float(start), float(index)])
+            start = None
+    merged: list[list[float]] = []
+    for start_s, end_s in spans:
+        if merged and start_s - merged[-1][1] <= 1.0:
+            merged[-1][1] = end_s
+        else:
+            merged.append([start_s, end_s])
+    return merged
 
 
 def _report(
@@ -409,7 +457,9 @@ def _limit_speakers(
         return rows
     limited = list(rows)
     for _ in range(40):
-        letters = {row[0] for row in limited}
+        # U means Whisper found speech that diarization could not label. It is
+        # not a person and must never be merged away to satisfy a speaker cap.
+        letters = {row[0] for row in limited if row[0] != UNKNOWN_SPEAKER}
         if len(letters) <= max_speakers:
             return limited
         duration: dict[str, float] = {}
@@ -422,12 +472,14 @@ def _limit_speakers(
         for letter, vec in list(centroids.items()):
             norm = float(np.linalg.norm(vec))
             centroids[letter] = vec / norm if norm else vec
+        if not letters:
+            return limited
         victim = min(letters, key=lambda letter: (duration.get(letter, 0.0), letter))
         target = None
         best = -2.0
         if victim in centroids:
             for other, centroid in centroids.items():
-                if other == victim:
+                if other == victim or other == UNKNOWN_SPEAKER:
                     continue
                 score = _cosine(centroids[victim], centroid)
                 if score > best:
@@ -437,10 +489,10 @@ def _limit_speakers(
             for index, row in enumerate(limited):
                 if row[0] != victim:
                     continue
-                if index > 0 and limited[index - 1][0] != victim:
+                if index > 0 and limited[index - 1][0] not in {victim, UNKNOWN_SPEAKER}:
                     target = limited[index - 1][0]
                     break
-                if index + 1 < len(limited) and limited[index + 1][0] != victim:
+                if index + 1 < len(limited) and limited[index + 1][0] not in {victim, UNKNOWN_SPEAKER}:
                     target = limited[index + 1][0]
                     break
         if target is None or target == victim:
@@ -533,7 +585,7 @@ def words_to_blocks(
     exemplars: dict[str, list[tuple[float, np.ndarray]]] = {}
     assigned: list[tuple[str, float, float, str, np.ndarray | None, str]] = []
     extra_n = 0
-    pyannote_n = len({letter for _start, _end, letter in spans})
+    pyannote_n = len({letter for _start, _end, letter in spans if letter != UNKNOWN_SPEAKER})
 
     def remember(letter: str, vec: np.ndarray | None, duration: float) -> None:
         # Only a turn too long to be a short reply trains that speaker's voice.
@@ -667,9 +719,11 @@ def words_to_blocks(
         for word_start, word_end, _token, _lang in clause:
             for letter, overlap in _overlap_letter(word_start, word_end, spans).items():
                 scores[letter] = scores.get(letter, 0.0) + overlap
+        # Attribution is useful metadata, not permission to discard speech.
+        # Pyannote can miss a quiet mic or a short turn.
         letter = max(scores, key=scores.get) if scores else _letter_at(0.5 * (start + end), spans)
         if letter is None:
-            continue
+            letter = UNKNOWN_SPEAKER
         text = _clean_text(" ".join(token for _start, _end, token, _lang in clause))
         lang = _majority_lang([item[3] for item in clause])
         vec = voice(start, end)
@@ -710,9 +764,11 @@ def words_to_blocks(
     for letter, _start, _end, _text, _vec, _lang in assigned:
         if letter not in order:
             order.append(letter)
-    kept = order[:max_speakers] if max_speakers is not None else order
+    known = [letter for letter in order if letter != UNKNOWN_SPEAKER]
+    kept = known[:max_speakers] if max_speakers is not None else known
     mapping = {old: LETTERS[index] for index, old in enumerate(kept) if index < len(LETTERS)}
-    fallback = mapping[kept[-1]] if kept else LETTERS[0]
+    mapping[UNKNOWN_SPEAKER] = UNKNOWN_SPEAKER
+    fallback = mapping[kept[-1]] if kept else UNKNOWN_SPEAKER
     blocks: list[tuple[str, float, float, str, str, np.ndarray | None]] = []
     for letter, start, end, text, vec, lang in assigned:
         if not text:
@@ -761,6 +817,7 @@ def process_range(
     min_speakers: int | None = None,
     max_speakers: int | None = None,
     label: str | None = None,
+    on_diarization=None,
 ) -> int:
     """Pyannote labels the whole buffer once. Whisper then transcribes it in
     30s windows, and each word keeps the speaker who was talking at that time.
@@ -780,6 +837,7 @@ def process_range(
         min_speakers=min_speakers,
         max_speakers=max_speakers,
         label=label,
+        on_diarization=on_diarization,
     )
     return emit_blocks(blocks, client, source, audio, origin_s, pipeline)
 
@@ -848,6 +906,7 @@ def process_split_channels(
     min_speakers: int | None = None,
     max_speakers: int | None = None,
     local_present: bool = True,
+    on_diarization=None,
 ) -> int:
     """Transcribe stereo capture without mixing: left=you, right=them.
 
@@ -882,6 +941,7 @@ def process_split_channels(
                 min_speakers=them_min,
                 max_speakers=them_max,
                 label="them",
+                on_diarization=on_diarization,
             )
             them_raw = [
                 (f"them-{letter}", start, end, text, lang) for letter, start, end, text, lang in them_blocks
@@ -905,6 +965,7 @@ def process_split_channels(
                 min_speakers=1,
                 max_speakers=1,
                 label="you",
+                on_diarization=on_diarization,
             )
             you_raw = [("you", start, end, text, lang) for _letter, start, end, text, lang in you_blocks]
             you_voices = _profile_vectors(you_raw, left, origin_s, getattr(local, "embed", None))
@@ -951,6 +1012,7 @@ def blocks_from_audio(
     min_speakers: int | None = None,
     max_speakers: int | None = None,
     label: str | None = None,
+    on_diarization=None,
 ) -> list[tuple[str, float, float, str, str]]:
     audio = np.ascontiguousarray(np.asarray(audio, dtype=np.float32).reshape(-1))
     audio_s = audio.size / SAMPLE_RATE if audio.size else 0.0
@@ -975,6 +1037,8 @@ def blocks_from_audio(
     _report(on_progress, "pyannote", 0, 0, 0.08, channel=channel)
     turns = pipeline.segment(audio, min_duration=MIN_TURN_S, fill_gaps=False)
     spans = speaker_spans(turns)
+    if on_diarization is not None:
+        on_diarization([[origin_s + start, origin_s + end] for start, end, _letter in spans])
     speakers = sorted({letter for _s, _e, letter in spans})
     print(
         f"  {tag}{len(turns)} pyannote turns → {len(spans)} blocks, "
@@ -983,14 +1047,14 @@ def blocks_from_audio(
     )
     _report(on_progress, "pyannote", 0, 0, 0.35, channel=channel)
     if not spans:
-        _report(on_progress, "whisper", 1, 1, 1.0, channel=channel)
-        return []
+        print(f"  {tag}no diarization spans; preserving Whisper text as speaker U", flush=True)
 
     window = int(WHISPER_WINDOW_S * SAMPLE_RATE)
     hop = int(WHISPER_HOP_S * SAMPLE_RATE)
     starts = list(range(0, max(audio.size, 1), hop)) if audio.size else [0]
     total = len(starts)
     decoded: list[tuple[float, float, list[tuple[float, float, str, float, str]]]] = []
+    failures: list[str] = []
     for index, offset in enumerate(starts, start=1):
         _report(on_progress, "whisper", index, total, 0.35 + 0.55 * ((index - 1) / total), channel=channel)
         clip = audio[offset : offset + window]
@@ -1004,6 +1068,7 @@ def blocks_from_audio(
         except Exception as exc:
             print(f"whisper failed ({type(exc).__name__}): {exc}", flush=True)
             decoded.append((offset_s, win_end, []))
+            failures.append(f"{offset_s:.1f}s–{win_end:.1f}s: {type(exc).__name__}")
             continue
         words: list[tuple[float, float, str, float, str]] = []
         for segment in _drop_repeated_segments(segments):
@@ -1020,6 +1085,8 @@ def blocks_from_audio(
         decoded.append((offset_s, win_end, words))
         _report(on_progress, "whisper", index, total, 0.35 + 0.55 * (index / total), channel=channel)
 
+    if failures:
+        raise RuntimeError("Whisper failed for " + ", ".join(failures))
     words = reconcile_window_words(decoded)
     return words_to_blocks(
         words,
@@ -1092,6 +1159,11 @@ def emit_blocks(
         except Exception as exc:
             print(f"failed to post segment: {exc}", flush=True)
             failed_starts.append(float(start))
+    if failed_starts:
+        raise RuntimeError(
+            "Could not save transcript turns at "
+            + ", ".join(f"{start:.1f}s" for start in failed_starts)
+        )
     try:
         vectors = _profile_vectors(blocks, audio, origin_s, getattr(pipeline, "embed", None))
         if vectors and hasattr(client, "send_voices"):

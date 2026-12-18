@@ -103,6 +103,7 @@ class IngestTests(unittest.TestCase):
         session.audio_cursor_s = 0.0
         session.title = "Untitled session"
         session.last_summarized_index = 0
+        session.capture_diagnostics = {}
 
     def test_posting_a_turn_advances_the_cursor(self) -> None:
         first = self.client.post(
@@ -203,6 +204,23 @@ class IngestTests(unittest.TestCase):
                 main.store.current.audio_cursor_s,
             ) = previous
             main.store.save()
+
+    def test_capture_diagnostics_are_saved_with_the_meeting(self) -> None:
+        response = self.client.post(
+            "/api/capture/diagnostics",
+            json={
+                "channels": {
+                    "mic": {"duration_s": 120, "speech_s": 34, "longest_silence_s": 61},
+                    "unknown": {"duration_s": 120},
+                }
+            },
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        state = self.client.get("/api/state").json()
+        self.assertEqual(
+            state["capture_diagnostics"],
+            {"mic": {"duration_s": 120.0, "speech_s": 34.0, "longest_silence_s": 61.0}},
+        )
 
 
 if __name__ == "__main__":

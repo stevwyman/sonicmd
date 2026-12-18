@@ -108,6 +108,76 @@ function formatClock(s) {
   return `${m}:${String(r).padStart(2, "0")}`;
 }
 
+function timelineBar(id, spans, duration, color) {
+  const bar = $(id);
+  if (!bar) return;
+  bar.innerHTML = "";
+  for (const pair of spans || []) {
+    const start = Math.max(0, Number(pair[0]) || 0);
+    const end = Math.max(start, Number(pair[1]) || start);
+    if (!duration || end <= start) continue;
+    const mark = document.createElement("b");
+    mark.style.left = `${(100 * start) / duration}%`;
+    mark.style.width = `${Math.max(0.35, (100 * (end - start)) / duration)}%`;
+    mark.style.background = color;
+    bar.appendChild(mark);
+  }
+}
+
+function coverageGaps(speech, transcript, duration) {
+  const gaps = [];
+  for (const [start, end] of speech || []) {
+    let cursor = Number(start) || 0;
+    const relevant = (transcript || []).filter((row) => Number(row[1]) > cursor && Number(row[0]) < end);
+    for (const [a, b] of relevant) {
+      const coveredStart = Math.max(cursor, Number(a) || 0);
+      if (coveredStart - cursor >= 5) gaps.push([cursor, coveredStart]);
+      cursor = Math.max(cursor, Number(b) || 0);
+    }
+    if (Number(end) - cursor >= 5) gaps.push([cursor, Number(end)]);
+  }
+  return gaps.filter(([start, end]) => end <= duration && end > start);
+}
+
+function renderCoverage(state, duration) {
+  const panel = $("coverage");
+  const coverage = state.coverage || {};
+  const hasData = duration > 0 && ((coverage.speech || []).length || (coverage.transcript || []).length);
+  panel.hidden = !hasData;
+  if (!hasData) return;
+  timelineBar("coverage-speech", coverage.speech, duration, "#0066cc");
+  timelineBar("coverage-diarization", coverage.diarization, duration, "#f0ab00");
+  timelineBar("coverage-transcript", coverage.transcript, duration, "#3e8635");
+  const gaps = coverageGaps(coverage.speech, coverage.transcript, duration);
+  timelineBar("coverage-gaps-bar", gaps, duration, "#c9190b");
+  const note = $("coverage-note");
+  const gapNote = $("coverage-gaps");
+  note.textContent = "blue: captured speech · amber: diarized · green: saved";
+  gapNote.textContent = gaps.length
+    ? `${gaps.length} captured-speech gap${gaps.length === 1 ? "" : "s"} missing from the transcript (red).`
+    : "No large captured-speech gaps detected.";
+}
+
+function syncAudioPlayer(state) {
+  const audio = $("recording-audio");
+  const hasAudio = Boolean(state.audio_path) && Number(state.audio_duration_s) > 0;
+  audio.hidden = !hasAudio;
+  if (!hasAudio) return;
+  const source = "/api/recording.wav";
+  if (audio.dataset.session !== state.id) {
+    audio.pause();
+    audio.src = source;
+    audio.dataset.session = state.id;
+  }
+}
+
+function playAt(seconds) {
+  const audio = $("recording-audio");
+  if (!audio || audio.hidden || !Number.isFinite(seconds)) return;
+  audio.currentTime = Math.max(0, seconds);
+  audio.play().catch(() => {});
+}
+
 const ROUTES = {
   speakers:
     "Speakers: Output StenoPod Speakers. One channel — the meeting only. The Mac mic is not recorded.",
@@ -381,7 +451,14 @@ function render(state, opts) {
     $("device").textContent = `Recording saved · ${formatClock(duration)}. Press Transcribe.`;
     setLamp("lamp-listen", "");
   } else if (transcribed) {
-    $("device").textContent = `Transcribed · ${formatClock(duration)}. Rename speakers, then Write notes.`;
+    const diagnostics = state.capture_diagnostics || {};
+    const weak = Object.entries(diagnostics).filter(([, row]) =>
+      Number(row.longest_silence_s || 0) >= 60 || Number(row.speech_s || 0) < 4
+    );
+    const warning = weak.length
+      ? ` Capture warning: ${weak.map(([name, row]) => `${name} silent for ${formatClock(row.longest_silence_s || 0)}`).join(", ")}.`
+      : "";
+    $("device").textContent = `Transcribed · ${formatClock(duration)}. Rename speakers, then Write notes.${warning}`;
     setLamp("lamp-listen", "");
   } else {
     $("device").textContent = route;
@@ -404,6 +481,11 @@ function render(state, opts) {
   syncTranscribeButton(state, listening, busy, hasRecording, transcribed);
   syncNotesButton(state, listening, busy);
   syncCaptureButton(listening, Boolean(state.capture && state.capture.running), busy, hasRecording);
+  $("btn-check-audio").disabled = listening || busy;
+  const retention = $("retention-days");
+  if (retention && document.activeElement !== retention) retention.value = String((state.settings || {}).retention_days || 0);
+  syncAudioPlayer(state);
+  renderCoverage(state, duration);
 
   const roster = $("roster");
   const renameInput = document.querySelector("#roster .rename input");
@@ -425,8 +507,35 @@ function render(state, opts) {
     li.style.setProperty("--spk", speakerColor(block.speaker));
     const langs = (block.langs || []).filter((code) => code && code !== "und");
     const langLabel = langs.length ? langs.join("/") : "—";
-    li.innerHTML = `<div class="who"><button type="button" title="Rename ${escapeHtml(block.name)}">${escapeHtml(block.name)}</button><span>${escapeHtml(formatWhen(block.start))} · ${escapeHtml(block.duration)} · ${escapeHtml(langLabel)}</span></div><div class="body">${escapeHtml(block.text)}</div>`;
+    const speakerIds = [...new Set((state.segments || []).map((row) => row.speaker).filter(Boolean))].sort();
+    const choices = speakerIds.map((id) => `<option value="${escapeHtml(id)}"${id === block.speaker ? " selected" : ""}>Speaker ${escapeHtml(id)}</option>`).join("");
+    li.innerHTML = `<div class="who"><button type="button" title="Rename ${escapeHtml(block.name)}">${escapeHtml(block.name)}</button><span>${escapeHtml(formatWhen(block.start))} · ${escapeHtml(block.duration)} · ${escapeHtml(langLabel)}</span><label class="reassign">Assign <select>${choices}</select></label></div><div class="body">${escapeHtml(block.text)}</div>`;
     li.querySelector("button").addEventListener("click", () => renameSpeaker(block.speaker, block.name));
+    li.querySelector("select").addEventListener("change", async (event) => {
+      const speaker = event.target.value;
+      if (speaker === block.speaker) return;
+      try {
+        const r = await fetch("/api/segments/reassign", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ segment_ids: block.segment_ids || [], speaker }),
+        });
+        const body = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(apiError(body, r.statusText));
+        render(body);
+      } catch (err) {
+        alert(err.message || String(err));
+        fetchState();
+      }
+    });
+    if (Number.isFinite(Number(block.audio_start_s))) {
+      li.classList.add("playable");
+      li.title = `Play from ${formatClock(block.audio_start_s)}`;
+      li.addEventListener("click", (event) => {
+        if (event.target.closest("button, select, label")) return;
+        playAt(Number(block.audio_start_s));
+      });
+    }
     list.appendChild(li);
   }
   $("tx-empty").hidden = (state.blocks || []).length > 0;
@@ -691,6 +800,51 @@ function apiError(body, fallback) {
   if (d) return JSON.stringify(d);
   return fallback;
 }
+
+$("btn-check-audio").addEventListener("click", async () => {
+  const btn = $("btn-check-audio");
+  btn.disabled = true;
+  btn.textContent = "Checking…";
+  try {
+    const r = await fetch("/api/capture/check", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ source: $("capture-source").value }),
+    });
+    const body = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(apiError(body, r.statusText));
+    const channels = Object.entries(body.channels || {});
+    const detail = channels.map(([name, row]) => `${name}: ${row.ok ? "ready" : "too quiet"} (peak ${Number(row.peak || 0).toFixed(3)})`).join("; ");
+    alert(body.ok ? `Audio check passed. ${detail}` : `Audio check needs attention. ${detail || body.error || "No signal."}`);
+  } catch (err) {
+    alert(err.message || String(err));
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Check audio";
+  }
+});
+
+$("retention-days").addEventListener("change", async (event) => {
+  const days = Number(event.target.value) || 0;
+  if (days && !confirm(`Automatically delete recordings older than ${days} days? The current open recording is kept.`)) {
+    if (lastState) render(lastState);
+    return;
+  }
+  try {
+    const r = await fetch("/api/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ retention_days: days }),
+    });
+    const body = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(apiError(body, r.statusText));
+    if (body.retention_removed) alert(`Removed ${body.retention_removed} expired recording(s).`);
+    render(body);
+  } catch (err) {
+    alert(err.message || String(err));
+    fetchState();
+  }
+});
 
 $("btn-capture").addEventListener("click", async () => {
   const btn = $("btn-capture");

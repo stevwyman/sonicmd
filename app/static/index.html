@@ -11,7 +11,7 @@
       rel="stylesheet"
       href="https://fonts.googleapis.com/css2?family=Red+Hat+Display:wght@500;700&family=Red+Hat+Mono:wght@400;500&family=Red+Hat+Text:wght@400;500&display=swap"
     />
-    <link rel="stylesheet" href="/static/styles.css?v=20261015c" />
+    <link rel="stylesheet" href="/static/styles.css?v=20261218a" />
   </head>
   <body>
     <header class="mast">
@@ -33,6 +33,7 @@
           <label class="spk-bounds">Min <input id="spk-min" type="number" inputmode="numeric" min="1" max="12" placeholder="auto" aria-label="Minimum speakers" /></label>
           <label class="spk-bounds">Max <input id="spk-max" type="number" inputmode="numeric" min="1" max="12" placeholder="auto" aria-label="Maximum speakers" /></label>
           <button type="button" class="ghost" id="btn-new">New meeting</button>
+          <button type="button" class="ghost" id="btn-check-audio">Check audio</button>
           <button type="button" id="btn-capture">Start recording</button>
           <button type="button" id="btn-transcribe" disabled>Transcribe</button>
           <div class="menu" id="download-menu">
@@ -52,6 +53,7 @@
         <span id="counts"></span>
       </p>
       <p class="device" id="device"></p>
+      <p class="privacy" id="privacy">Local-only: audio, transcripts, and notes stay on this Mac. <label>Delete recordings after <select id="retention-days"><option value="0">never</option><option value="30">30 days</option><option value="60">60 days</option><option value="90">90 days</option></select></label></p>
       <div id="meter" class="meter" hidden>
         <div class="meter-col" id="meter-you" hidden>
           <span class="meter-name">You</span>
@@ -86,6 +88,15 @@
           <h2 id="tx-h">Transcript</h2>
           <ul id="roster" class="roster" aria-label="Speakers"></ul>
           <p class="hint" id="rename-hint" hidden>Click a speaker to rename. Then press Write notes to refresh the summary.</p>
+          <section class="coverage" id="coverage" hidden aria-label="Transcript coverage">
+            <div class="coverage-head"><b>Coverage</b><span id="coverage-note"></span></div>
+            <div class="coverage-row"><span>Speech</span><i id="coverage-speech"></i></div>
+            <div class="coverage-row"><span>Speakers</span><i id="coverage-diarization"></i></div>
+            <div class="coverage-row"><span>Transcript</span><i id="coverage-transcript"></i></div>
+            <div class="coverage-row"><span>Gaps</span><i id="coverage-gaps-bar"></i></div>
+            <p id="coverage-gaps"></p>
+          </section>
+          <audio id="recording-audio" controls preload="metadata" hidden></audio>
           <ol id="transcript" class="takes"></ol>
           <p class="empty" id="tx-empty">Choose StenoPod Speakers or Headphones, then press <strong>Start recording</strong>. Press <strong>Transcribe</strong> when you are done.</p>
         </section>
@@ -100,6 +111,6 @@
         </section>
       </main>
     </div>
-    <script src="/static/app.js?v=20261015b"></script>
+    <script src="/static/app.js?v=20261218a"></script>
   </body>
 </html>

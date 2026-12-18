@@ -75,6 +75,11 @@ class Session(BaseModel):
     audio_cursor_s: float = 0.0
     audio_duration_s: float = 0.0
     capture_source: str | None = None
+    # Per-channel energy summary saved with the recording, so a capture-route
+    # failure is visible after the sidecar exits.
+    capture_diagnostics: dict[str, dict[str, float]] = Field(default_factory=dict)
+    # Timeline spans reported by the host after transcription.
+    coverage: dict[str, list[list[float]]] = Field(default_factory=dict)
     job_kind: str | None = Field(default=None, exclude=True)
     job_stage: str | None = Field(default=None, exclude=True)
     job_progress: float | None = Field(default=None, exclude=True)
@@ -167,8 +172,11 @@ class Session(BaseModel):
             if grouped and grouped[-1]["speaker"] == s.speaker:
                 block = grouped[-1]
                 block["texts"].append(s.text)
+                block["segment_ids"].append(s.id)
                 block["duration_ms"] += s.duration_ms
                 block["end"] = s.t
+                if s.audio_end_s is not None:
+                    block["audio_end_s"] = s.audio_end_s
                 if s.lang not in block["langs"]:
                     block["langs"].append(s.lang)
             else:
@@ -180,7 +188,10 @@ class Session(BaseModel):
                         "end": s.t,
                         "langs": [s.lang],
                         "source": s.source,
+                        "audio_start_s": s.audio_start_s,
+                        "audio_end_s": s.audio_end_s,
                         "texts": [s.text],
+                        "segment_ids": [s.id],
                         "duration_ms": s.duration_ms,
                     }
                 )
@@ -233,6 +244,15 @@ class Session(BaseModel):
             "audio_cursor_s": self.audio_cursor_s,
             "audio_duration_s": self.audio_duration_s,
             "capture_source": self.capture_source,
+            "capture_diagnostics": self.capture_diagnostics,
+            "coverage": {
+                **self.coverage,
+                "transcript": [
+                    [float(s.audio_start_s), float(s.audio_end_s)]
+                    for s in self.segments
+                    if s.audio_start_s is not None and s.audio_end_s is not None
+                ],
+            },
             "job": (
                 {
                     "kind": self.job_kind,

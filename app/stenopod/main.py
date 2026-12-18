@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import math
@@ -45,6 +46,7 @@ def _load_repo_env() -> None:
 _load_repo_env()
 
 DATA_DIR = Path(os.environ.get("DATA_DIR", "./data")).resolve()
+SETTINGS_FILE = DATA_DIR / "settings.json"
 LLM_MODEL = os.environ.get("LLM_MODEL", "mlx-community/Qwen2.5-7B-Instruct-4bit")
 APP_URL = os.environ.get("APP_URL", "http://127.0.0.1:8780")
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
@@ -87,6 +89,24 @@ _job_clock: dict[str, Any] = {
     "started": None,
     "log": [],
 }
+
+
+def load_settings() -> dict[str, int]:
+    try:
+        raw = json.loads(SETTINGS_FILE.read_text())
+        days = int(raw.get("retention_days", 0))
+    except Exception:
+        days = 0
+    return {"retention_days": days if days in {0, 30, 60, 90} else 0}
+
+
+settings = load_settings()
+
+
+def save_settings() -> None:
+    temp = SETTINGS_FILE.with_suffix(".tmp")
+    temp.write_text(json.dumps(settings, indent=2))
+    os.replace(temp, SETTINGS_FILE)
 
 
 def _audio_time(value: float | None) -> float | None:
@@ -165,6 +185,30 @@ class LevelBody(BaseModel):
         if not math.isfinite(float(value)):
             return 0.0
         return max(0.0, min(1.0, float(value)))
+
+
+class CaptureDiagnosticsBody(BaseModel):
+    channels: dict[str, dict[str, float]] = Field(default_factory=dict)
+
+
+class CoverageBody(BaseModel):
+    coverage: dict[str, list[list[float]]] = Field(default_factory=dict)
+
+
+class ReassignSegmentsBody(BaseModel):
+    segment_ids: list[str] = Field(min_length=1, max_length=400)
+    speaker: str = Field(min_length=1, max_length=1)
+
+
+class SettingsBody(BaseModel):
+    retention_days: int = 0
+
+    @field_validator("retention_days")
+    @classmethod
+    def retention_choice(cls, value: int) -> int:
+        if value not in {0, 30, 60, 90}:
+            raise ValueError("Retention must be 0, 30, 60, or 90 days.")
+        return value
 
 
 class SpeakerNameBody(BaseModel):
@@ -418,6 +462,25 @@ def capture_wav(path: str) -> Path:
     return target
 
 
+def apply_retention() -> int:
+    """Delete only opted-in, old capture files; never delete the open meeting."""
+    days = int(settings.get("retention_days", 0))
+    if days <= 0:
+        return 0
+    cutoff = time.time() - days * 86400
+    current = Path(store.current.audio_path).resolve() if store.current.audio_path else None
+    removed = 0
+    for wav in captures_dir().glob("*.wav"):
+        try:
+            if wav.resolve() == current or wav.stat().st_mtime >= cutoff:
+                continue
+            store.forget_wav(wav)
+            removed += 1
+        except OSError:
+            continue
+    return removed
+
+
 def _wav_stamp(root: Path) -> tuple[tuple[str, int, int], ...]:
     items: list[tuple[str, int, int]] = []
     for path in root.glob("*.wav"):
@@ -542,6 +605,7 @@ def activate_recording(wav: Path, duration_s: float, restart: bool) -> None:
         session.last_summarized_index = 0
         session.speaker_names = {}
         session.speaker_embeddings = {}
+        session.coverage = {}
         session.summary_error = None
         session.transcribe_error = None
         clear_job(session)
@@ -617,6 +681,7 @@ def public_state() -> dict[str, Any]:
             "levels": sidecar_state.get("levels") if listening else None,
         },
         "capture": sidecar_ctl.status(),
+        "settings": dict(settings),
     }
     job = out.get("job")
     if isinstance(job, dict):
@@ -1055,6 +1120,84 @@ async def sidecar_levels(body: LevelBody) -> dict[str, Any]:
     return {"ok": True}
 
 
+@app.post("/api/capture/diagnostics")
+async def capture_diagnostics(body: CaptureDiagnosticsBody) -> dict[str, Any]:
+    clean: dict[str, dict[str, float]] = {}
+    for channel, values in body.channels.items():
+        name = str(channel).strip().lower()
+        if name not in {"mic", "system", "mixed"}:
+            continue
+        row: dict[str, float] = {}
+        for key in ("duration_s", "speech_s", "longest_silence_s"):
+            try:
+                value = float(values.get(key, 0.0))
+            except (AttributeError, TypeError, ValueError):
+                continue
+            if math.isfinite(value) and value >= 0:
+                row[key] = value
+        if row:
+            clean[name] = row
+    async with lock:
+        store.current.capture_diagnostics = clean
+        store.save()
+    return {"ok": True}
+
+
+@app.post("/api/coverage")
+async def save_coverage(body: CoverageBody) -> dict[str, Any]:
+    clean: dict[str, list[list[float]]] = {}
+    for kind in ("speech", "diarization"):
+        rows: list[list[float]] = []
+        for item in body.coverage.get(kind, []):
+            if not isinstance(item, list) or len(item) != 2:
+                continue
+            start, end = _audio_time(item[0]), _audio_time(item[1])
+            if start is not None and end is not None and end > start:
+                rows.append([start, end])
+        clean[kind] = rows
+    async with lock:
+        store.current.coverage = clean
+        store.save()
+    return {"ok": True}
+
+
+@app.post("/api/segments/reassign")
+async def reassign_segments(body: ReassignSegmentsBody) -> dict[str, Any]:
+    if job_busy():
+        raise HTTPException(409, "Wait for recording and transcription to finish.")
+    speaker = body.speaker.upper()
+    allowed = {row.speaker for row in store.current.segments} | {"U"}
+    if speaker not in allowed:
+        raise HTTPException(400, "Choose an existing speaker label.")
+    wanted = set(body.segment_ids)
+    async with lock:
+        changed = 0
+        for segment in store.current.segments:
+            if segment.id in wanted:
+                segment.speaker = speaker
+                changed += 1
+        if not changed:
+            raise HTTPException(404, "Transcript turns were not found.")
+        # Attribution changes invalidate generated notes, but not the transcript.
+        store.current.notes = ""
+        store.current.notes_updated_at = None
+        store.current.last_summarized_index = 0
+        store.current.summary_error = None
+        store.save()
+    await broadcast({"type": "state", "state": public_state()})
+    return public_state()
+
+
+@app.post("/api/settings")
+async def update_settings(body: SettingsBody) -> dict[str, Any]:
+    settings["retention_days"] = body.retention_days
+    save_settings()
+    removed = await asyncio.to_thread(apply_retention)
+    state = public_state()
+    state["retention_removed"] = removed
+    return state
+
+
 @app.post("/api/progress")
 async def job_progress(request: Request, body: ProgressBody) -> dict[str, Any]:
     require_local(request)
@@ -1137,6 +1280,21 @@ async def capture_start(request: Request, body: CaptureStartBody | None = None) 
         store.save()
     await broadcast({"type": "state", "state": public_state()})
     return {**result, "state": public_state()}
+
+
+@app.post("/api/capture/check")
+async def capture_check(request: Request, body: CaptureStartBody | None = None) -> dict[str, Any]:
+    require_local(request)
+    if job_busy():
+        raise HTTPException(409, "Stop the active job before checking audio.")
+    payload = body or CaptureStartBody()
+    source = "system" if payload.source in {"speakers", "system"} else payload.source
+    result = await asyncio.to_thread(
+        sidecar_ctl.capture_check,
+        source,
+        payload.mic_device if source == "both" else None,
+    )
+    return result
 
 
 @app.post("/api/capture/stop")
@@ -1365,6 +1523,15 @@ async def download_notes() -> PlainTextResponse:
         media_type="text/markdown",
         headers={"Content-Disposition": "attachment; filename=notes.md"},
     )
+
+
+@app.get("/api/recording.wav")
+async def recording_audio() -> FileResponse:
+    path = store.current.audio_path
+    if not path:
+        raise HTTPException(404, "No recording for this meeting.")
+    wav = capture_wav(path)
+    return FileResponse(wav, media_type="audio/wav")
 
 
 @app.websocket("/ws")

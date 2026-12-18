@@ -12,6 +12,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "host"))
 
 from chunk_transcribe import (  # noqa: E402
     SAMPLE_RATE,
+    audio_diagnostics,
+    blocks_from_audio,
     covered_prefix,
     emit_blocks,
     words_to_blocks,
@@ -73,7 +75,8 @@ class EmitCursorTests(unittest.TestCase):
             ("A", 0.0, 2.0, "First.", "en"),
             ("A", 2.0, 4.0, "Second.", "en"),
         ]
-        self.assertEqual(emit_blocks(blocks, client, "file", None, 0.0, None), 1)
+        with self.assertRaisesRegex(RuntimeError, "Could not save transcript turns"):
+            emit_blocks(blocks, client, "file", None, 0.0, None)
         self.assertEqual(client.rows, [0.0])
 
 
@@ -83,6 +86,52 @@ class WordsToBlocksTests(unittest.TestCase):
         blocks = words_to_blocks(words, [(0.0, 2.0, "A")], 0.0)
         self.assertEqual(_texts(blocks), ["Hello there."])
         self.assertEqual(blocks[0][0], "A")
+
+    def test_words_without_a_diarizer_span_are_preserved_as_unknown(self) -> None:
+        words = [(0.2, 0.5, "Hello", "en"), (0.6, 1.0, "there.", "en")]
+        blocks = words_to_blocks(words, [], 0.0)
+        self.assertEqual(_texts(blocks), ["Hello there."])
+        self.assertEqual(blocks[0][0], "U")
+
+    def test_no_diarizer_span_does_not_skip_whisper(self) -> None:
+        class NoTurns:
+            embed = None
+
+            def segment(self, *_args, **_kwargs):
+                return []
+
+        def transcribe(_clip, _model):
+            return [{"text": "Hello there.", "start": 0.2, "end": 1.0, "words": [
+                {"word": "Hello", "start": 0.2, "end": 0.5, "probability": 0.9},
+                {"word": "there.", "start": 0.6, "end": 1.0, "probability": 0.9},
+            ]}]
+
+        audio = np.full(SAMPLE_RATE, 0.2, dtype=np.float32)
+        blocks = blocks_from_audio(audio, 0.0, transcribe, "test", NoTurns())
+        self.assertEqual(_texts(blocks), ["Hello there."])
+        self.assertEqual(blocks[0][0], "U")
+
+    def test_a_failed_whisper_window_fails_the_job_for_retry(self) -> None:
+        class OneTurn:
+            embed = None
+
+            def segment(self, *_args, **_kwargs):
+                return [type("Turn", (), {"start": 0.0, "end": 1.0, "local_id": "speaker"})()]
+
+        def broken(_clip, _model):
+            raise RuntimeError("Metal unavailable")
+
+        audio = np.full(SAMPLE_RATE, 0.2, dtype=np.float32)
+        with self.assertRaisesRegex(RuntimeError, "Whisper failed for"):
+            blocks_from_audio(audio, 0.0, broken, "test", OneTurn())
+
+    def test_capture_diagnostics_reports_long_silence(self) -> None:
+        audio = np.zeros(5 * SAMPLE_RATE, dtype=np.float32)
+        audio[2 * SAMPLE_RATE : 3 * SAMPLE_RATE] = 0.1
+        self.assertEqual(
+            audio_diagnostics(audio),
+            {"duration_s": 5.0, "speech_s": 1.0, "longest_silence_s": 2.0},
+        )
 
     def test_a_pause_splits_sentences(self) -> None:
         # The gap has to clear both the clause split and the one-second merge.

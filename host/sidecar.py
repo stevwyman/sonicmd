@@ -14,6 +14,7 @@ import subprocess
 import sys
 import threading
 import time
+import tempfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime, timezone
 from pathlib import Path
@@ -32,6 +33,8 @@ force_hf_offline()
 
 from chunk_transcribe import (
     load_wav,
+    audio_diagnostics,
+    activity_spans,
     process_range,
     process_split_channels,
     read_wav_range,
@@ -625,6 +628,26 @@ class AppClient:
         except httpx.HTTPError as exc:
             print(f"progress failed: {exc}", file=sys.stderr)
 
+    def send_capture_diagnostics(self, channels: dict[str, dict[str, float]]) -> None:
+        try:
+            with self._lock:
+                r = self.http.post(
+                    f"{self.base_url}/api/capture/diagnostics",
+                    json={"channels": channels},
+                )
+            if r.is_error:
+                raise httpx.HTTPStatusError("diagnostics rejected", request=r.request, response=r)
+        except httpx.HTTPError as exc:
+            # This is diagnostic information; do not make a valid transcript fail.
+            print(f"capture diagnostics failed: {exc}", file=sys.stderr)
+
+    def send_coverage(self, coverage: dict[str, list[list[float]]]) -> None:
+        try:
+            with self._lock:
+                self.http.post(f"{self.base_url}/api/coverage", json={"coverage": coverage}).raise_for_status()
+        except httpx.HTTPError as exc:
+            print(f"coverage report failed: {exc}", file=sys.stderr)
+
 
 def transcribe_clip(audio: np.ndarray, model: str) -> list[dict]:
     """One Whisper window. Segment times are relative to this clip.
@@ -1058,9 +1081,14 @@ def run_file(args: argparse.Namespace, client: AppClient) -> None:
     else:
         audio = decode_file(path)
     stereo = audio.ndim == 2 and audio.shape[1] >= 2
+    coverage: dict[str, list[list[float]]] = {"speech": [], "diarization": []}
+    def remember_diarization(spans: list[list[float]]) -> None:
+        coverage["diarization"].extend(spans)
     if stereo:
         left = np.ascontiguousarray(audio[:, 0])
         right = np.ascontiguousarray(audio[:, 1])
+        client.send_capture_diagnostics({"mic": audio_diagnostics(left), "system": audio_diagnostics(right)})
+        coverage["speech"] = activity_spans(np.maximum(np.abs(left), np.abs(right)))
         left_s = speech_seconds(left)
         right_s = speech_seconds(right)
         print(
@@ -1111,6 +1139,7 @@ def run_file(args: argparse.Namespace, client: AppClient) -> None:
                 min_speakers=_speaker_floor(args),
                 max_speakers=_speaker_ceiling(args),
                 label=channel_label,
+                on_diarization=remember_diarization,
             )
         else:
             print("Pipeline: left=you (mic), right=them (system). Whisper on each side, then merge.")
@@ -1132,12 +1161,15 @@ def run_file(args: argparse.Namespace, client: AppClient) -> None:
                 min_speakers=_speaker_floor(args),
                 max_speakers=_speaker_ceiling(args),
                 local_present=has_local,
+                on_diarization=remember_diarization,
             )
     else:
         print("Pipeline: pyannote on the full recording, then Whisper")
         pipeline = prepare_pipeline(args)
         client.heartbeat(False, str(path), "file", args.model, phase="transcribing", wav=str(path))
         mono = np.ascontiguousarray(audio.reshape(-1))
+        client.send_capture_diagnostics({"mixed": audio_diagnostics(mono)})
+        coverage["speech"] = activity_spans(mono)
         process_range(
             mono,
             0.0,
@@ -1150,7 +1182,9 @@ def run_file(args: argparse.Namespace, client: AppClient) -> None:
             transcribe_from=start_s,
             min_speakers=_speaker_floor(args),
             max_speakers=_speaker_ceiling(args),
+            on_diarization=remember_diarization,
         )
+    client.send_coverage(coverage)
     client.heartbeat(False, str(path), "file", args.model, phase="idle", wav=str(path))
 
 
@@ -1261,6 +1295,26 @@ def run_capture_test() -> None:
         print("   Microphone is capturing speech.")
 
 
+def run_capture_check(source: str, mic_device: str | None = None) -> None:
+    """Machine-readable two-second preflight used by the web UI."""
+    _, system_name = pick_device(None)
+    tmp = Path(tempfile.mkdtemp(prefix="stenopod-preflight-"))
+    results: dict[str, dict[str, float | bool]] = {}
+    try:
+        if source in {"system", "speakers", "both"}:
+            peak, rms = _record_device_wav(f":{system_name}", 2.0, tmp / "system.wav")
+            results["system"] = {"peak": peak, "rms": rms, "ok": peak >= 0.008}
+        if source in {"mic", "both"}:
+            _, mic_name = pick_mic_device(mic_device)
+            peak, rms = _record_device_wav(f":{mic_name}", 2.0, tmp / "mic.wav")
+            results["mic"] = {"peak": peak, "rms": rms, "ok": peak >= 0.012}
+    finally:
+        for path in tmp.glob("*"):
+            path.unlink(missing_ok=True)
+        tmp.rmdir()
+    print(json.dumps({"ok": bool(results) and all(bool(row["ok"]) for row in results.values()), "channels": results}))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="StenoPod Metal Whisper sidecar")
     parser.add_argument("--app", default="http://127.0.0.1:8780", help="StenoPod app URL")
@@ -1282,6 +1336,7 @@ def main() -> None:
     parser.add_argument("--control-port", type=int, default=CONTROL_PORT)
     parser.add_argument("--list-devices", action="store_true")
     parser.add_argument("--capture-test", action="store_true", help="Record 3s from BlackHole and the Mac mic")
+    parser.add_argument("--capture-check", action="store_true", help="Record a short JSON preflight check")
     # Older app processes still pass these. Capture ignores them.
     parser.add_argument("--diarize", default="pyannote", help=argparse.SUPPRESS)
     parser.add_argument("--chunk-seconds", type=float, default=55.0, help=argparse.SUPPRESS)
@@ -1313,6 +1368,12 @@ def main() -> None:
         if sys.platform != "darwin":
             raise SystemExit("The sidecar is macOS-only (Metal / AVFoundation).")
         run_capture_test()
+        return
+
+    if args.capture_check:
+        if sys.platform != "darwin":
+            raise SystemExit("The sidecar is macOS-only (Metal / AVFoundation).")
+        run_capture_check(args.source, args.mic_device)
         return
 
     if sys.platform != "darwin":

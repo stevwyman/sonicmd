@@ -227,6 +227,29 @@ def process_file(
     return {"ok": True, "start_s": start_s, "end_s": end_s, "wav": wav}
 
 
+def capture_check(source: str, mic_device: str | None = None) -> dict[str, Any]:
+    """Run the short host-side device preflight without starting a meeting."""
+    py = python_bin()
+    if not py.is_file():
+        return {"ok": False, "error": "Host venv missing. Run `make sidecar-venv`."}
+    cmd = [str(py), str(sidecar_script()), "--capture-check", "--source", source]
+    if mic_device:
+        cmd.extend(["--mic-device", mic_device])
+    try:
+        proc = subprocess.run(cmd, cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=20)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "Audio check timed out."}
+    for line in reversed((proc.stdout or "").splitlines()):
+        try:
+            data = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(data, dict):
+            return data
+    error = (proc.stderr or proc.stdout or "Audio check failed.").strip()
+    return {"ok": False, "error": error[-500:]}
+
+
 def _was_killed(code: int | None) -> bool:
     if code is None:
         return False

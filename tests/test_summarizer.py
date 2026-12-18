@@ -59,6 +59,16 @@ class WarmNotesTests(unittest.TestCase):
         self.assertEqual(second, "notes\nmore")
         self.assertEqual(pid1, pid2)
 
+    def test_long_transcript_is_folded_in_bounded_turn_chunks(self) -> None:
+        transcript = "[Speaker A] " + ("first " * 1_500) + "\n[Speaker B] " + ("second " * 1_500)
+        chunks = Summarizer.split_transcript(transcript, limit=1_000)
+        self.assertGreater(len(chunks), 2)
+        self.assertEqual("".join(chunks), transcript.strip())
+        self.assertTrue(all(len(chunk) <= 1_000 for chunk in chunks))
+
+        notes = asyncio.run(self.summarizer.summarize("", transcript))
+        self.assertEqual(notes, "notes\nmore")
+
     def test_a_failed_reply_leaves_the_process_warm(self) -> None:
         asyncio.run(self.summarizer.summarize("", "hello"))
         pid = self.summarizer._proc.pid
